@@ -9,13 +9,12 @@ import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.viewModels
 import androidx.compose.ui.platform.ComposeView
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 class PanelActivity : ComponentActivity(), SensorEventListener {
-    private val model: PanelModel by viewModels()
+    private val model: PanelModel by viewModels { PanelModel.Factory }
     private val sensors by lazy { getSystemService(SENSOR_SERVICE) as SensorManager }
     private lateinit var tilt: TextView
 
@@ -24,7 +23,7 @@ class PanelActivity : ComponentActivity(), SensorEventListener {
         setContentView(R.layout.panel)
         tilt = findViewById(R.id.tilt)
         findViewById<ComposeView>(R.id.board).setContent {
-            Board(model.state.collectAsStateWithLifecycle().value, { model.load(true) }, model::inspect)
+            PanelRoute(model)
         }
     }
     override fun onResume() {
