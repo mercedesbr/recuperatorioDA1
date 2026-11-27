@@ -23,7 +23,8 @@ fun PanelRoute(model: PanelModel) {
         onRefresh = model::refresh,
         onInspect = model::inspect,
         onCloseDetail = model::closeDetail,
-        onLowBatteryOnlyChange = model::setLowBatteryOnly
+        onLowBatteryOnlyChange = model::setLowBatteryOnly,
+        onMarkReviewed = model::markReviewed
     )
 }
 
@@ -34,7 +35,8 @@ fun Board(
     onRefresh: () -> Unit,
     onInspect: (String) -> Unit,
     onCloseDetail: () -> Unit,
-    onLowBatteryOnlyChange: (Boolean) -> Unit
+    onLowBatteryOnlyChange: (Boolean) -> Unit,
+    onMarkReviewed: (String) -> Unit
 ) {
     MaterialTheme {
         LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp),
@@ -62,6 +64,12 @@ fun Board(
                                 TextButton(onClick = onCloseDetail) { Text("Cerrar") }
                             }
                             Text("${robot.sector} · Batería ${robot.battery}%")
+                            if (robot.reviewed) {
+                                Text("✓ Revisada", style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.primary)
+                            } else {
+                                Button(onClick = { onMarkReviewed(robot.id) }) { Text("Marcar como revisada") }
+                            }
                         }
                     }
                 }
@@ -98,7 +106,7 @@ fun Board(
                 }
                 items(state.visible, key = { it.id }) { robot ->
                     OutlinedButton(onClick = { onInspect(robot.id) }, modifier = Modifier.fillMaxWidth()) {
-                        Text("${robot.id} · ${robot.sector} · ${robot.battery}%")
+                        Text("${robot.id} · ${robot.sector} · ${robot.battery}%" + if (robot.reviewed) " · ✓" else "")
                     }
                 }
             }

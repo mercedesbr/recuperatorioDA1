@@ -22,9 +22,9 @@ data class Notice(val text: String, val isError: Boolean = false)
 
 data class PanelState(
     /** Ronda vigente completa: de acá sale la ficha (filtrar no la afecta). */
-    val rows: List<Robot> = emptyList(),
+    val rows: List<FleetItem> = emptyList(),
     /** Lo que se lista: la ronda completa o solo batería baja (filtrado en SQL). */
-    val visible: List<Robot> = emptyList(),
+    val visible: List<FleetItem> = emptyList(),
     /** Filtro "Solo batería baja". */
     val lowBatteryOnly: Boolean = false,
     /** Identidad de la unidad seleccionada, no una copia de sus datos. */
@@ -36,7 +36,7 @@ data class PanelState(
     val notice: Notice? = null
 ) {
     /** La ficha se deriva de la ronda vigente: si la unidad ya no está, no hay ficha. */
-    val detail: Robot? get() = selectedId?.let { id -> rows.firstOrNull { it.id == id } }
+    val detail: FleetItem? get() = selectedId?.let { id -> rows.firstOrNull { it.id == id } }
 }
 
 class PanelModel(
@@ -59,6 +59,22 @@ class PanelModel(
     fun inspect(id: String) = select(id)
 
     fun closeDetail() = select(null)
+
+    /** Consigna 3: persiste la marca (idempotente) y relee para mostrarla en ficha y lista. */
+    fun markReviewed(id: String) {
+        viewModelScope.launch {
+            try {
+                val isNew = repo.markReviewed(id)
+                reload()
+                val text = if (isNew) "$id marcada como revisada." else "$id ya estaba marcada como revisada."
+                _uiState.update { it.copy(notice = Notice(text)) }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                _uiState.update { it.copy(notice = Notice("No se pudo guardar la marca de $id. Podés reintentar.", isError = true)) }
+            }
+        }
+    }
 
     fun setLowBatteryOnly(enabled: Boolean) {
         saved[KEY_LOW_BATTERY] = enabled

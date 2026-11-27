@@ -61,15 +61,29 @@ sealed interface RefreshOutcome {
 /** Consigna 1: "menos de 30 %" (29 entra, 30 no). */
 const val LOW_BATTERY_THRESHOLD = 30
 
-/** Lo que la pantalla necesita de la copia local: la ronda completa y lo que se lista. */
-data class FleetSnapshot(val all: List<Robot>, val visible: List<Robot>)
+/** Modelo de pantalla: dato remoto (ronda) + dato del usuario (revisada). */
+data class FleetItem(val id: String, val sector: String, val battery: Int, val reviewed: Boolean)
 
-class FleetStore(context: Context) : SQLiteOpenHelper(context, "anden.db", null, 1) {
+/** Lo que la pantalla necesita de la copia local: la ronda completa y lo que se lista. */
+data class FleetSnapshot(val all: List<FleetItem>, val visible: List<FleetItem>)
+
+class FleetStore(context: Context) : SQLiteOpenHelper(context, "anden.db", null, DB_VERSION) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE fleet(id TEXT PRIMARY KEY, sector TEXT NOT NULL, battery INTEGER NOT NULL)")
         db.execSQL("INSERT INTO fleet VALUES ('DEMO-01','Taller (muestra)',68)")
+        db.execSQL(CREATE_REVIEWED)
     }
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+
+    /** Migraciones paso a paso: nunca se borran datos del usuario. */
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) db.execSQL(CREATE_REVIEWED) // v1 -> v2: marcas de inspección
+    }
+
+    /** Consigna 3: marca idempotente por id. Devuelve true si es nueva, false si ya existía. */
+    fun markReviewed(id: String): Boolean {
+        val values = ContentValues().apply { put("id", id) }
+        return writableDatabase.insertWithOnConflict("reviewed", null, values, SQLiteDatabase.CONFLICT_IGNORE) != -1L
+    }
 
     /**
      * Ronda completa + vista filtrada, leídas en la misma transacción para que sean coherentes.
@@ -79,9 +93,9 @@ class FleetStore(context: Context) : SQLiteOpenHelper(context, "anden.db", null,
         val db = readableDatabase
         db.beginTransactionNonExclusive()
         try {
-            val all = query(db, "SELECT id,sector,battery FROM fleet ORDER BY id")
+            val all = query(db, "$SELECT_ITEMS ORDER BY f.id")
             val visible = if (lowBatteryOnly) {
-                query(db, "SELECT id,sector,battery FROM fleet WHERE battery < $LOW_BATTERY_THRESHOLD ORDER BY id")
+                query(db, "$SELECT_ITEMS WHERE f.battery < $LOW_BATTERY_THRESHOLD ORDER BY f.id")
             } else all
             db.setTransactionSuccessful()
             return FleetSnapshot(all, visible)
@@ -90,9 +104,11 @@ class FleetStore(context: Context) : SQLiteOpenHelper(context, "anden.db", null,
         }
     }
 
-    private fun query(db: SQLiteDatabase, sql: String): List<Robot> = db.rawQuery(sql, null).use { cursor ->
+    private fun query(db: SQLiteDatabase, sql: String): List<FleetItem> = db.rawQuery(sql, null).use { cursor ->
         buildList {
-            while (cursor.moveToNext()) add(Robot(cursor.getString(0), cursor.getString(1), cursor.getInt(2)))
+            while (cursor.moveToNext()) {
+                add(FleetItem(cursor.getString(0), cursor.getString(1), cursor.getInt(2), cursor.getInt(3) == 1))
+            }
         }
     }
 
@@ -115,6 +131,14 @@ class FleetStore(context: Context) : SQLiteOpenHelper(context, "anden.db", null,
             db.endTransaction()
         }
     }
+
+    private companion object {
+        const val DB_VERSION = 2
+        /** Tabla del usuario, separada de la ronda: replace() no la toca. */
+        const val CREATE_REVIEWED = "CREATE TABLE IF NOT EXISTS reviewed(id TEXT PRIMARY KEY)"
+        const val SELECT_ITEMS = "SELECT f.id, f.sector, f.battery, (r.id IS NOT NULL) " +
+            "FROM fleet f LEFT JOIN reviewed r ON r.id = f.id"
+    }
 }
 
 /** Única puerta a los datos. Recibe sus dependencias (singletons de AppContainer). */
@@ -127,6 +151,10 @@ class FleetRepository(
 
     suspend fun snapshot(lowBatteryOnly: Boolean): FleetSnapshot =
         withContext(Dispatchers.IO) { store.snapshot(lowBatteryOnly) }
+
+    /** true si la marca es nueva; false si ya estaba (idempotente). */
+    suspend fun markReviewed(id: String): Boolean =
+        withContext(Dispatchers.IO) { store.markReviewed(id) }
 
     /**
      * Pide la ronda, la valida completa y solo si es válida reemplaza la copia local.
