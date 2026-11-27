@@ -14,13 +14,19 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** Aviso para el operador. isError permite destacarlo (además del texto). */
 data class Notice(val text: String, val isError: Boolean = false)
 
 data class PanelState(
-    /** Ronda vigente completa (fuente: la copia local del Repository). */
+    /** Ronda vigente completa: de acá sale la ficha (filtrar no la afecta). */
     val rows: List<Robot> = emptyList(),
+    /** Lo que se lista: la ronda completa o solo batería baja (filtrado en SQL). */
+    val visible: List<Robot> = emptyList(),
+    /** Filtro "Solo batería baja". */
+    val lowBatteryOnly: Boolean = false,
     /** Identidad de la unidad seleccionada, no una copia de sus datos. */
     val selectedId: String? = null,
     /** Primera lectura de la copia local en curso. */
@@ -37,14 +43,36 @@ class PanelModel(
     private val repo: FleetRepository,
     private val saved: SavedStateHandle
 ) : ViewModel() {
-    private val _uiState = MutableStateFlow(PanelState(selectedId = saved[KEY_SELECTED]))
+    private val _uiState = MutableStateFlow(
+        PanelState(
+            selectedId = saved[KEY_SELECTED],
+            lowBatteryOnly = saved[KEY_LOW_BATTERY] ?: false
+        )
+    )
     val uiState: StateFlow<PanelState> = _uiState.asStateFlow()
+
+    /** Serializa "leer la copia local y publicarla" para que dos lecturas no se pisen. */
+    private val reloadMutex = Mutex()
 
     init { loadLocal() }
 
     fun inspect(id: String) = select(id)
 
     fun closeDetail() = select(null)
+
+    fun setLowBatteryOnly(enabled: Boolean) {
+        saved[KEY_LOW_BATTERY] = enabled
+        _uiState.update { it.copy(lowBatteryOnly = enabled) }
+        viewModelScope.launch {
+            try {
+                reload()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                _uiState.update { it.copy(notice = Notice("No se pudo leer la copia local.", isError = true)) }
+            }
+        }
+    }
 
     fun refresh() {
         val current = _uiState.value
@@ -54,14 +82,9 @@ class PanelModel(
             try {
                 val outcome = repo.refresh()
                 // Solo una ronda aceptada cambia la copia local; en otro caso se conserva la vigente.
-                val rows = if (outcome is RefreshOutcome.Accepted) repo.local() else _uiState.value.rows
-                val previous = _uiState.value.selectedId
-                val kept = previous?.takeIf { id -> rows.any { it.id == id } }
-                if (kept != previous) saved[KEY_SELECTED] = kept
-                val closedNote = if (previous != null && kept == null) " La ficha de $previous se cerró: no está en la ronda." else ""
-                _uiState.update {
-                    it.copy(rows = rows, selectedId = kept, notice = outcome.toNotice(closedNote))
-                }
+                val closed = if (outcome is RefreshOutcome.Accepted) reload() else null
+                val closedNote = closed?.let { " La ficha de $it se cerró: no está en la ronda." } ?: ""
+                _uiState.update { it.copy(notice = outcome.toNotice(closedNote)) }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
@@ -75,10 +98,8 @@ class PanelModel(
     private fun loadLocal() {
         viewModelScope.launch {
             try {
-                val rows = repo.local()
-                val selected = _uiState.value.selectedId?.takeIf { id -> rows.any { it.id == id } }
-                saved[KEY_SELECTED] = selected
-                _uiState.update { it.copy(rows = rows, selectedId = selected, notice = Notice("Copia local")) }
+                reload()
+                _uiState.update { it.copy(notice = Notice("Copia local")) }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
@@ -87,6 +108,19 @@ class PanelModel(
                 _uiState.update { it.copy(loading = false) }
             }
         }
+    }
+
+    /**
+     * Relee la copia local con el filtro vigente y publica ronda + lista.
+     * Si la unidad seleccionada ya no está en la ronda, cierra la ficha y devuelve su id.
+     */
+    private suspend fun reload(): String? = reloadMutex.withLock {
+        val snapshot = repo.snapshot(_uiState.value.lowBatteryOnly)
+        val previous = _uiState.value.selectedId
+        val kept = previous?.takeIf { id -> snapshot.all.any { it.id == id } }
+        if (kept != previous) saved[KEY_SELECTED] = kept
+        _uiState.update { it.copy(rows = snapshot.all, visible = snapshot.visible, selectedId = kept) }
+        if (previous != null && kept == null) previous else null
     }
 
     private fun select(id: String?) {
@@ -109,6 +143,7 @@ class PanelModel(
 
     companion object {
         private const val KEY_SELECTED = "selectedId"
+        private const val KEY_LOW_BATTERY = "lowBatteryOnly"
 
         val Factory: ViewModelProvider.Factory = viewModelFactory {
             initializer {

@@ -58,6 +58,12 @@ sealed interface RefreshOutcome {
     data object BadFormat : RefreshOutcome
 }
 
+/** Consigna 1: "menos de 30 %" (29 entra, 30 no). */
+const val LOW_BATTERY_THRESHOLD = 30
+
+/** Lo que la pantalla necesita de la copia local: la ronda completa y lo que se lista. */
+data class FleetSnapshot(val all: List<Robot>, val visible: List<Robot>)
+
 class FleetStore(context: Context) : SQLiteOpenHelper(context, "anden.db", null, 1) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE fleet(id TEXT PRIMARY KEY, sector TEXT NOT NULL, battery INTEGER NOT NULL)")
@@ -65,9 +71,26 @@ class FleetStore(context: Context) : SQLiteOpenHelper(context, "anden.db", null,
     }
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
 
-    fun read(): List<Robot> = readableDatabase.rawQuery(
-        "SELECT id,sector,battery FROM fleet ORDER BY id", null
-    ).use { cursor ->
+    /**
+     * Ronda completa + vista filtrada, leídas en la misma transacción para que sean coherentes.
+     * El filtro se resuelve en SQL, no en Kotlin.
+     */
+    fun snapshot(lowBatteryOnly: Boolean): FleetSnapshot {
+        val db = readableDatabase
+        db.beginTransactionNonExclusive()
+        try {
+            val all = query(db, "SELECT id,sector,battery FROM fleet ORDER BY id")
+            val visible = if (lowBatteryOnly) {
+                query(db, "SELECT id,sector,battery FROM fleet WHERE battery < $LOW_BATTERY_THRESHOLD ORDER BY id")
+            } else all
+            db.setTransactionSuccessful()
+            return FleetSnapshot(all, visible)
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun query(db: SQLiteDatabase, sql: String): List<Robot> = db.rawQuery(sql, null).use { cursor ->
         buildList {
             while (cursor.moveToNext()) add(Robot(cursor.getString(0), cursor.getString(1), cursor.getInt(2)))
         }
@@ -102,7 +125,8 @@ class FleetRepository(
 ) {
     private val listType = object : TypeToken<List<RobotDto?>>() {}.type
 
-    suspend fun local(): List<Robot> = withContext(Dispatchers.IO) { store.read() }
+    suspend fun snapshot(lowBatteryOnly: Boolean): FleetSnapshot =
+        withContext(Dispatchers.IO) { store.snapshot(lowBatteryOnly) }
 
     /**
      * Pide la ronda, la valida completa y solo si es válida reemplaza la copia local.
